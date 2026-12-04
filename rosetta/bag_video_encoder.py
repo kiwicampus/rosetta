@@ -45,12 +45,15 @@ _JPEG_SOI = b"\xff\xd8\xff"
 
 _DEFAULT_TARGET_UNITS = 12
 
-# Capped low: h264_nvmpi drops output packets once the aggregate rate frames are pushed at
-# gets high enough, and NVENC is already saturated around 5 sessions. Swept on this robot.
+# Capped low: NVENC is already saturated around 5 sessions. Swept on this robot.
 _DEFAULT_MAX_CONCURRENT = 5
 
-# Decode scales on threads instead of processes: it has no hardware limit, and more processes
-# would raise the push rate that costs packets.
+# nvmpi drops any finished packet its pool cannot hold, and both of its 10 buffer queues can
+# finish between two reads; 32 (its maximum) holds them all, the default of 10 does not.
+_NVMPI_PACKET_POOL_SIZE = "32"
+
+# Decode scales on threads instead of processes: it has no hardware limit, so it needs no more
+# encoder sessions.
 _DEFAULT_DECODE_THREADS = 2
 
 # Below this a segment costs more in fork, encoder setup and concat than it saves. Matters on
@@ -422,6 +425,8 @@ class PlannedBagVideoEncoder:
         self._pix_fmt = pix_fmt
         # Fragmented MP4 has no edit list, so B-frame reorder delay would offset every pts.
         self._codec_options = {**(codec_options or {}), "bf": "0"}
+        if vcodec.endswith("_nvmpi"):
+            self._codec_options.setdefault("packet_pool_size", _NVMPI_PACKET_POOL_SIZE)
         self._target_units = int(target_units)
         self._max_concurrent = max(1, int(max_concurrent))
         self._decode_threads = max(1, int(decode_threads))
