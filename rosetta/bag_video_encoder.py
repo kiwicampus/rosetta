@@ -48,12 +48,12 @@ _DEFAULT_TARGET_UNITS = 12
 # Capped low: NVENC is already saturated around 5 sessions. Swept on this robot.
 _DEFAULT_MAX_CONCURRENT = 5
 
-# nvmpi drops any finished packet its pool cannot hold, and both of its 10 buffer queues can
-# finish between two reads; 32 (its maximum) holds them all, the default of 10 does not.
+# nvmpi drops any finished packet its pool cannot hold; the frames in both of its buffer queues
+# can finish between two reads, and its maximum of 32 holds them for up to 15 buffers per queue.
 _NVMPI_PACKET_POOL_SIZE = "32"
 
-# Decode scales on threads instead of processes: it has no hardware limit, so it needs no more
-# encoder sessions.
+# Decode scales on threads instead of processes, since each extra process opens another encoder
+# session.
 _DEFAULT_DECODE_THREADS = 2
 
 # Below this a segment costs more in fork, encoder setup and concat than it saves. Matters on
@@ -61,7 +61,8 @@ _DEFAULT_DECODE_THREADS = 2
 # ways; long ones are unaffected.
 _MIN_SEGMENT_ROWS = 500
 
-# The drop is a load race, so a repeat usually clears it; three failures are not contention.
+# Safety net for an encoder that still returns fewer packets than frames; the nvmpi pool size
+# should prevent it, so three failures in a row are a real fault.
 _ENCODE_ATTEMPTS = 3
 
 _FRAGMENTED_MP4_OPTIONS = {"movflags": "frag_keyframe+empty_moov"}
@@ -144,6 +145,17 @@ def plan_segments(
     return segments
 
 
+def segment_codec_options(
+    vcodec: str, requested: Optional[Dict[str, str]] = None
+) -> Dict[str, str]:
+    """The caller's codec options plus the ones every segment encoder must open with."""
+    # Fragmented MP4 has no edit list, so B-frame reorder delay would offset every pts.
+    options = {**(requested or {}), "bf": "0"}
+    if vcodec.endswith("_nvmpi"):
+        options.setdefault("packet_pool_size", _NVMPI_PACKET_POOL_SIZE)
+    return options
+
+
 def _jpeg_from_payload(payload: bytes) -> Optional[bytes]:
     """Return the JPEG bytes embedded in a CDR-serialized CompressedImage."""
     offset = payload.find(_JPEG_SOI)
@@ -166,8 +178,8 @@ def _encode_segment(
     A PyAV exception cannot survive the pool's pickling -- it surfaces as
     ``BrokenProcessPool`` two levels from the cause -- so it is re-raised flattened.
     """
-    # The loss is load-dependent, not content-dependent, so re-encoding the same rows normally
-    # succeeds. Only that failure retries; anything else is a defect and must surface at once.
+    # A short packet count does not depend on the content, so the same rows are retried. Only
+    # that failure retries; anything else is a defect and must surface at once.
     last: Optional[Exception] = None
     for attempt in range(_ENCODE_ATTEMPTS):
         try:
@@ -423,10 +435,7 @@ class PlannedBagVideoEncoder:
         self._fps = int(fps)
         self._vcodec = vcodec
         self._pix_fmt = pix_fmt
-        # Fragmented MP4 has no edit list, so B-frame reorder delay would offset every pts.
-        self._codec_options = {**(codec_options or {}), "bf": "0"}
-        if vcodec.endswith("_nvmpi"):
-            self._codec_options.setdefault("packet_pool_size", _NVMPI_PACKET_POOL_SIZE)
+        self._codec_options = segment_codec_options(vcodec, codec_options)
         self._target_units = int(target_units)
         self._max_concurrent = max(1, int(max_concurrent))
         self._decode_threads = max(1, int(decode_threads))
